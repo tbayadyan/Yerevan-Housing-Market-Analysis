@@ -1,0 +1,399 @@
+---
+title: "The Rise of Housing Prices in Yerevan After 2022"
+subtitle: "DS 116 Data Visualization: Final Project"
+author: "Group 15: Tamara Bayadyan, Irina Ghahramanyan"
+date: "December 5, 2026"
+output:
+  pdf_document:
+    number_sections: true
+    fig_caption: true
+fontsize: 11pt
+geometry: margin=2.2cm
+header-includes:
+  - \usepackage{float}
+  - \usepackage{booktabs}
+  - \usepackage{caption}
+  - \captionsetup[figure]{font=small, labelfont=bf}
+  - \captionsetup[table]{font=small, labelfont=bf}
+abstract: "Armenia received a large inflow of migrants, mostly from Russia, in 2022, and many of them settled in Yerevan. We use the Central Bank of Armenia's quality-adjusted Residential Property Price Index and its transaction counts (2018 Q1 to 2026 Q3) to study how Yerevan's apartment prices developed after 2022. Prices in Yerevan are about 22% higher in 2025 than in 2021, and the gain has not been reversed. Apartment prices outside the capital rose even faster, by about 52%. Even the 2024 correction left prices about 18% above their end-2021 level. However, the average quarterly growth rate after 2022 is not statistically higher than in 2018 to 2021, because prices were already rising quickly before 2022. The increase was very uneven across the city: the Center sub-district gained about 31%, and the West and North gained about 14%. Finally, the number of sales and the rate of price growth moved in opposite directions: in the 2023 price boom, sales fell by more than a third."
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.pos = "!htb",
+                      out.width = "100%", dpi = 300)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+library(sf)
+library(patchwork)
+library(ggrepel)
+library(knitr)
+library(kableExtra)
+```
+
+```{r data}
+source("R/prepare_data.R")
+
+period_colors <- c("Before 2022 (2018-2021)" = "grey55",
+                   "From 2022 (2022-2026)" = "#B2182B")
+zone_colors <- c(Center = "#7B3294", North = "#1B7837", East = "#E08214",
+                 West = "#2166AC", South = "#8C510A")
+
+theme_report <- theme_minimal(base_size = 9) +
+  theme(plot.title = element_text(face = "bold", size = 10),
+        plot.subtitle = element_text(size = 8.5, colour = "grey30"),
+        plot.caption = element_text(size = 7, colour = "grey40"),
+        legend.position = "bottom",
+        panel.grid.minor = element_blank())
+theme_set(theme_report)
+
+q_label <- function(d) paste0(format(d, "%Y"), " Q", (as.integer(format(d, "%m")) + 2) %/% 3)
+```
+
+```{r numbers}
+yer <- yerevan_prices
+idx_2021q4 <- yer$index[yer$date == as.Date("2021-12-31")]
+idx_2023q4 <- yer$index[yer$date == as.Date("2023-12-31")]
+idx_last <- yer$index[yer$date == max(yer$date)]
+last_q <- q_label(max(yer$date))
+avg_year <- yer %>% group_by(year) %>% summarise(avg = mean(index))
+avg_2021 <- avg_year$avg[avg_year$year == 2021]
+avg_2025 <- avg_year$avg[avg_year$year == 2025]
+avg_2018 <- avg_year$avg[avg_year$year == 2018]
+growth_21_25 <- 100 * (avg_2025 / avg_2021 - 1)
+growth_18_21 <- 100 * (avg_2021 / avg_2018 - 1)
+post_min <- yer %>% filter(year %in% c(2024, 2025)) %>% slice_min(index)
+region_avg <- prices %>% filter(year %in% c(2021, 2025)) %>%
+  group_by(series, year) %>% summarise(avg = mean(index), .groups = "drop") %>%
+  pivot_wider(names_from = year, values_from = avg, names_prefix = "y") %>%
+  mutate(pct = 100 * (y2025 / y2021 - 1))
+out_growth <- region_avg$pct[region_avg$series == "Outside Yerevan"]
+house_growth <- region_avg$pct[region_avg$series == "Individual houses"]
+qoq_test <- t.test(qoq_growth ~ period, data = yer)
+qoq_means <- yer %>% filter(!is.na(qoq_growth)) %>% group_by(period) %>%
+  summarise(mean = mean(qoq_growth), sd = sd(qoq_growth), n = n(),
+            se = sd / sqrt(n), low = mean - qt(0.975, n - 1) * se,
+            high = mean + qt(0.975, n - 1) * se)
+pre_mean <- qoq_means$mean[1]
+post_mean <- qoq_means$mean[2]
+zc <- zone_change %>% arrange(desc(pct_change))
+sales_year <- yerevan_sales %>% mutate(year = as.integer(format(date, "%Y"))) %>%
+  group_by(year) %>% summarise(sales = sum(sales))
+s <- function(y) sales_year$sales[sales_year$year == y]
+h4 <- yer %>% left_join(yerevan_sales, by = "date") %>%
+  filter(!is.na(sales_yoy), !is.na(yoy_growth))
+h4_test <- cor.test(h4$sales_yoy, h4$yoy_growth)
+f1 <- function(x) formatC(x, format = "f", digits = 1)
+```
+
+# Overview
+
+Housing is the largest purchase most Armenian households ever make. Its price also affects rents, construction activity, bank lending and the stability of the financial system. In 2022, after the start of the war in Ukraine, Armenia received a wave of new residents, mostly from Russia, and most of them settled in Yerevan. Newspapers reported sharply rising rents and apartment prices in the capital (Euronews, 2022; JAMnews, 2023), but those reports were based on anecdotes and on a few months of data.
+
+This report uses almost nine years of official, quality-adjusted price data to answer four questions:
+
+1. How did Yerevan's apartment prices change after 2022?
+2. Did the increase persist?
+3. How did price growth differ across the city?
+4. How did the number of sales move alongside prices?
+
+The results matter to several groups. Families can use them to decide whether to buy now or keep renting. Developers and banks can use them when assessing mortgage risk. The Yerevan municipality and the government can use them when evaluating housing policy, such as the mortgage income-tax refund and zoning. Our goal is descriptive. We document what happened and how strongly, and we do not claim that migration was the only cause.
+
+# Data Description
+
+All data come from the **Central Bank of Armenia (CBA), Residential Property Price Index (RPPI)** statistics page (CBA, 2026a). We used the "export all data" Excel file, downloaded on 4 December 2026 and included in the project as `data/cba_rppi_export.xlsx`. The CBA builds the index from the **Cadastre Committee's** official register of every property ownership change in Armenia. Before estimating the index, it removes data-entry errors and non-market deals (CBA, 2026b). The data are quarterly, from 2018 Q1 to `r last_q` (35 quarters), and include three groups of variables:
+
+* **Price index (2018 = 100):** for Armenia as a whole, Yerevan apartments, apartments outside Yerevan, individual houses, and Yerevan's five *sub-strata*: Center, North, East, South and West. The index is **hedonic**. A regression of log price on floor area, building age, floor level, construction material and location separates "pure" price change from changes in *which* apartments happened to be sold. For example, a quarter with many new luxury flats would raise a simple average price per m², but it does not move this index.
+* **Growth rates:** the change compared with the previous quarter and with the same quarter one year earlier, both in %.
+* **Number and value of apartment sales** in each sub-stratum.
+
+The CBA does not publish indices for Yerevan's 12 administrative districts. Instead, each district belongs to exactly one sub-stratum: Center = Kentron; North = Arabkir, Davtashen, Kanaker-Zeytun; East = Avan, Nor Nork, Nork-Marash; South = Erebuni, Nubarashen, Shengavit; West = Ajapnyak, Malatia-Sebastia (CBA, 2026b, Appendix A). We recorded this mapping in `data/district_zones.csv` and joined it to the Yerevan district shapefile used in the course's spatial lecture. This lets us draw the results on a map.
+
+We define the **"before" period as 2018–2021** and the **"after" period as 2022 to `r last_q`**. The migration wave began in March 2022, so 2022 Q1 is the first quarter that could be affected. In our proposal we planned to use the Cadastre's average price per m² by district, but its website no longer offers the 2018–2025 reports. The CBA index is in fact the better measure, because it is quality-adjusted. All prices are nominal (in drams, not adjusted for inflation).
+
+# Literature Review
+
+Economists have long linked population inflows to housing costs. Saiz (2007) studied U.S. cities and found that an immigration inflow equal to 1% of a city's population raises rents and house values by about 1% in the short run. This is because the housing stock cannot grow as fast as demand. Gonzalez and Ortega (2013) studied Spain's 2000–2010 immigration wave. They estimate that it explains roughly a quarter of the decade's rise in house prices, together with a large boom in construction. Both studies imply that a sudden inflow should first push up prices and rents. Construction (quantity) responds only later.
+
+For Armenia, the evidence is mainly from journalists and industry. In 2022, reporters and real-estate agents described Yerevan rents rising by 30% or more within months. They also said that rents moved much more than sale prices, and that most newcomers rented rather than bought (Euronews, 2022; JAMnews, 2023). Industry sources point to a second, purely domestic driver. Since 2014, the government has refunded the income tax paid on mortgage interest when buyers purchase newly built housing. This supports demand for new apartments. The refund was withdrawn in Yerevan in 2025 (JAMnews, 2026), and expectations that it would end led to a buying rush in 2024 (Grant Thornton Armenia, 2026). On measurement, Eurostat (2013) recommends hedonic indices for exactly the problem we face: the mix of apartments sold changes from quarter to quarter. This is the method the CBA follows. Our contribution is to show the official series visually, by sub-district, together with sales volumes, from before the migration shock to almost four years after it.
+
+# Hypotheses
+
+* **H1:** Housing prices in Yerevan increased significantly after 2022 compared with the pre-2022 period.
+* **H2:** The increase persisted in the years after 2022, and prices did not return to pre-2022 levels.
+* **H3:** Price increases varied across Yerevan's sub-districts.
+* **H4:** Changes in the number of apartment sales were associated with changes in prices.
+
+# Analysis
+
+## H1: Did prices rise after 2022?
+
+```{r fig1, fig.height=3.1, fig.cap="Yerevan apartment prices compared with the rest of Armenia, 2018 to 2026 (quarterly, 2018 = 100)."}
+fig1_data <- prices %>%
+  filter(series %in% c("Yerevan", "Outside Yerevan", "Individual houses")) %>%
+  mutate(series = case_when(
+    series == "Yerevan" ~ "Apartments in Yerevan",
+    series == "Outside Yerevan" ~ "Apartments outside Yerevan",
+    series == "Individual houses" ~ "Individual houses (all Armenia)"
+  ))
+
+label_df <- data.frame(
+  date = as.Date("2022-02-15"),
+  index = 290,
+  label = "After the 2022 migration wave"
+)
+
+ggplot(fig1_data, aes(x = date, y = index, colour = series)) +
+  geom_hline(yintercept = 100, colour = "grey60", linewidth = 0.3) +
+  geom_vline(xintercept = as.Date("2022-01-01"), linetype = "dashed",
+             colour = "#B2182B", linewidth = 0.6) +
+  geom_line(linewidth = 0.8) +
+  geom_point(data = filter(fig1_data, series == "Apartments in Yerevan"),
+             size = 0.9) +
+  geom_text(data = label_df, aes(x = date, y = index, label = label),
+            hjust = 0, size = 2.8, colour = "#B2182B", inherit.aes = FALSE) +
+  scale_colour_manual(values = c("Apartments in Yerevan" = "#B2182B",
+                                 "Apartments outside Yerevan" = "grey40",
+                                 "Individual houses (all Armenia)" = "#4393C3")) +
+  labs(title = "Prices rose everywhere, and apartments outside Yerevan rose fastest",
+       subtitle = "Quality-adjusted residential property price index",
+       x = "Quarter", y = "Price index (2018 average = 100)", colour = NULL,
+       caption = "Source: Central Bank of Armenia, RPPI.")
+```
+
+Figure 1 shows that Yerevan apartment prices roughly doubled over the whole period. However, the rise was not a single jump in 2022. Prices were already climbing fast in 2018–2020, then flattened in 2021, and 2022 itself was a turbulent year. The index rose in the first half of 2022, then fell by 7% in the third quarter, the only sharp drop in the series. The large post-2022 increase came **in 2023**, when the index rose from `r f1(yer$index[yer$date == as.Date("2022-12-31")])` to `r f1(idx_2023q4)` in four quarters. A plausible reason for the 2022 dip, which our data cannot test, is that the dram strengthened sharply against the dollar that year. Many Yerevan sellers set prices in dollars, so the same dollar price became fewer drams. The most surprising result in Figure 1 is that Yerevan was **not** the fastest-growing market. From 2021 to 2025, the apartment index outside Yerevan rose by `r f1(out_growth)`%, and individual houses by `r f1(house_growth)`%, compared with `r f1(growth_21_25)`% in the capital. Regional prices started to pull away in 2020–2021, before the migration wave, so migration cannot be the main reason. One plausible contributor is the mortgage income-tax refund. It was gradually withdrawn from new buildings in Yerevan (it stopped applying there in 2025) but remains available in the regions, which makes subsidised buying outside the capital relatively more attractive (JAMnews, 2026). So the post-2022 increase in Yerevan was real, but it happened in a country where housing was becoming more expensive everywhere. It cannot be attributed only to newcomers settling in the capital.
+
+```{r fig2, fig.height=2.8, fig.cap="Left: average price level in each year. Right: average quarter-on-quarter price growth before and after 2022, with 95% confidence intervals."}
+annual <- yer %>%
+  group_by(year, period) %>%
+  summarise(avg = mean(index), n = n(), .groups = "drop") %>%
+  mutate(year_lab = ifelse(n < 4, paste0(year, "*"), as.character(year)))
+
+p2a <- ggplot(annual, aes(x = year_lab, y = avg, fill = period)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = round(avg)), vjust = -0.4, size = 2.6) +
+  scale_fill_manual(values = period_colors) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Average yearly price level",
+       subtitle = "* 2026 covers Q1 to Q3 only",
+       x = "Year", y = "Average index (2018 = 100)", fill = NULL) +
+  theme(legend.position = "bottom")
+
+p2b <- ggplot(qoq_means, aes(x = period, y = mean, colour = period)) +
+  geom_hline(yintercept = 0, colour = "grey60", linewidth = 0.3) +
+  geom_jitter(data = filter(yer, !is.na(qoq_growth)),
+              aes(y = qoq_growth), width = 0.12, alpha = 0.35, size = 1.2) +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.15, linewidth = 0.8) +
+  geom_point(size = 2.6) +
+  scale_colour_manual(values = period_colors) +
+  scale_x_discrete(labels = c("2018-2021", "2022-2026")) +
+  labs(title = "Price growth per quarter",
+       subtitle = "Dots = quarters; bars = mean, 95% CI",
+       x = "Period", y = "Change from previous quarter (%)") +
+  theme(legend.position = "none")
+
+p2a + p2b + plot_layout(widths = c(1.5, 1))
+```
+
+Figure 2 separates two meanings of "prices increased after 2022". **Price level:** the average index was `r round(avg_2021)` in 2021 and `r round(avg_2025)` in 2025, `r f1(growth_21_25)`% higher, and every year from 2023 onward is above every year before 2022. **Growth rate:** the right panel shows that the average quarterly growth after 2022 (`r f1(post_mean)`%) is *not* higher than before (`r f1(pre_mean)`%). The 95% confidence intervals overlap almost completely, and a Welch t-test finds no significant difference (t = `r f1(qoq_test$statistic)`, p = `r round(qoq_test$p.value, 2)`). The 2018–2021 period already had a `r f1(growth_18_21)`% rise of its own. The post-2022 period also shows much larger spread: both the largest quarterly gain (+11% in 2023 Q1) and the largest loss (-7% in 2022 Q3) happen after 2022. **H1 is therefore supported for price levels but not for the speed of growth.** After 2022 the market became more volatile, not uniformly faster.
+
+## H2: Did the increase persist?
+
+```{r fig3, fig.height=2.7, fig.cap="Year-on-year change of apartment prices in each Yerevan sub-district (red = prices higher than a year earlier, blue = lower)."}
+heat <- zone_prices %>%
+  filter(!is.na(yoy_growth)) %>%
+  mutate(q = factor(q_label(date), levels = unique(q_label(date))),
+         zone = factor(zone, levels = rev(zone_levels)))
+
+ggplot(heat, aes(x = q, y = zone, fill = yoy_growth)) +
+  geom_tile(colour = "white", linewidth = 0.3) +
+  geom_vline(xintercept = which(levels(heat$q) == "2022 Q1") - 0.5,
+             linewidth = 0.6) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = 0, limits = c(-25, 40), oob = squish,
+                       labels = function(x) paste0(x, "%")) +
+  scale_x_discrete(breaks = levels(heat$q)[grepl("Q1", levels(heat$q))]) +
+  labs(title = "After 2022, price growth came in one big wave (2023), a pause (2024-25) and a new rise",
+       subtitle = "Black line = start of 2022",
+       x = "Quarter", y = "Yerevan sub-district",
+       fill = "Change vs.\nsame quarter\na year earlier") +
+  theme(legend.position = "right", panel.grid = element_blank())
+```
+
+Figure 3 shows the year-on-year price change for every sub-district and quarter. If the 2022–2023 increase had been temporary, we would see a **blue band** after it: prices falling below the level of a year before. There is some blue in 2024 and early 2025, especially in the South and West, but it is pale. These were small corrections of about -5%, compared with gains of 20–30% in 2023. By late 2025 the whole map turns red again, and the Center has its strongest growth of the whole period in 2026. In numbers, the lowest value of the Yerevan index during the 2024–2025 correction (`r f1(post_min$index)` in `r q_label(post_min$date)`) was still `r f1(100 * (post_min$index / idx_2021q4 - 1))`% above the end-2021 level (`r f1(idx_2021q4)`). By `r last_q` the index was `r f1(100 * (idx_last / idx_2021q4 - 1))`% above it. **H2 is supported.** Apart from the brief dip in 2022 Q3, when the index fell just below its end-2021 value, prices never returned to pre-2022 levels. The 2024 correction removed only a small part of the 2023 gain, and growth then resumed. This persistence is consistent with the literature (Saiz, 2007). A demand shock raises prices quickly, but new supply takes years to arrive, so prices do not simply return to their old level once the inflow ends. It is also consistent with the 2024 buying rush ahead of the end of the mortgage refund in Yerevan (Grant Thornton Armenia, 2026).
+
+## H3: Which parts of Yerevan gained the most?
+
+```{r fig4, fig.height=3.3, fig.cap="Average price index in 2025 compared with 2021, by Yerevan sub-district. Left: bar chart. Right: the same values on the map of Yerevan's 12 administrative districts, coloured by the sub-district they belong to."}
+p4a <- ggplot(zc, aes(x = reorder(zone, pct_change), y = pct_change)) +
+  geom_col(aes(fill = pct_change), width = 0.65) +
+  geom_text(aes(label = paste0("+", f1(pct_change), "%")), hjust = -0.15,
+            size = 2.8) +
+  geom_hline(yintercept = growth_21_25, linetype = "dashed",
+             colour = "grey30") +
+  annotate("text", x = 0.6, y = growth_21_25 + 0.5, hjust = 0, size = 2.5,
+           label = paste0("Yerevan: +", f1(growth_21_25), "%")) +
+  scale_fill_distiller(palette = "YlOrRd", direction = 1,
+                       limits = c(10, 32)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.3))) +
+  coord_flip() +
+  labs(title = "Price change, 2021 to 2025",
+       x = "Sub-district", y = "Change in average price index (%)") +
+  guides(fill = "none")
+
+map_labels <- yerevan_map %>%
+  st_point_on_surface() %>%
+  mutate(lon = st_coordinates(.)[, 1], lat = st_coordinates(.)[, 2])
+
+p4b <- ggplot(yerevan_map) +
+  geom_sf(aes(fill = pct_change), colour = "white", linewidth = 0.4) +
+  geom_text_repel(data = map_labels, aes(x = lon, y = lat, label = district),
+                  size = 2.1, colour = "black", bg.color = "white",
+                  min.segment.length = 0.3, seed = 1) +
+  scale_fill_distiller(palette = "YlOrRd", direction = 1,
+                       limits = c(10, 32),
+                       labels = function(x) paste0("+", x, "%")) +
+  labs(title = "Where the increase happened", fill = "Price change\n2021-2025") +
+  theme_void(base_size = 9) +
+  theme(plot.title = element_text(face = "bold", size = 10),
+        legend.position = "right")
+
+p4a + p4b + plot_layout(widths = c(1, 1.25))
+```
+
+Figure 4 shows that the increase was **very uneven**. **Center** (Kentron) gained the most, `r f1(zc$pct_change[1])`%, more than twice as much as **North** (Arabkir, Davtashen, Kanaker-Zeytun) and **West** (Ajapnyak, Malatia-Sebastia), at about `r round(min(zc$pct_change))`%. East and South are in between. This ranking is not what one would expect from a simple story of "new residents pushing up the cheapest areas". The Center was already the most expensive area, and the North contains the popular Arabkir district. A likely explanation is that the newcomers, many of them reportedly working in IT on relatively high incomes, mainly wanted central apartments near offices and services. North and West, by contrast, had the most sales in 2025 (see the table in the Appendix). This suggests that more apartments came onto the market there, which absorbed the extra demand. Figure 3 also shows that the Center's lead is recent: in 2026 its year-on-year growth exceeded 30%. Because each colour on the map covers several districts, the map shows sub-district averages and cannot reveal differences *within*, for example, the North. **H3 is supported**: the gap between the fastest- and slowest-growing sub-districts is `r f1(max(zc$pct_change) - min(zc$pct_change))` percentage points.
+
+## H4: Did sales move together with prices?
+
+```{r fig5, fig.height=3.6, fig.cap="Top: number of apartment sales in Yerevan each quarter, by sub-district. Bottom: year-on-year change of the Yerevan apartment price index over the same quarters."}
+p5a <- ggplot(transactions, aes(x = date, y = sales, fill = zone)) +
+  geom_col(width = 80) +
+  scale_fill_manual(values = zone_colors) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y",
+               expand = expansion(mult = 0.01)) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Sales collapsed in the 2023 price boom and reached record highs in 2025-2026",
+       x = NULL, y = "Apartment sales\nper quarter", fill = "Sub-district") +
+  theme(legend.position = "right")
+
+p5b <- ggplot(filter(yer, !is.na(yoy_growth)), aes(x = date, y = yoy_growth)) +
+  geom_hline(yintercept = 0, colour = "grey50", linewidth = 0.3) +
+  geom_col(aes(fill = yoy_growth > 0), width = 80) +
+  scale_fill_manual(values = c("TRUE" = "#B2182B", "FALSE" = "#2166AC"),
+                    labels = c("TRUE" = "Price rise", "FALSE" = "Price fall")) +
+  scale_x_date(limits = range(transactions$date) + c(-45, 45),
+               date_breaks = "1 year", date_labels = "%Y",
+               expand = expansion(mult = 0.01)) +
+  labs(x = "Quarter", y = "Price change vs.\nyear earlier (%)", fill = NULL) +
+  theme(legend.position = "right")
+
+p5a / p5b + plot_layout(heights = c(1.4, 1))
+```
+
+Figure 5 puts sales volume and price growth on the same time axis. The two do **not** move together. In 2023, when prices grew by 20–25% a year, sales in Yerevan fell from `r comma(s(2022))` in 2022 to `r comma(s(2023))` in 2023, their lowest level in the data, even below the 2020 COVID year. When price growth stopped in 2024, sales recovered. In 2025 they reached a record `r comma(s(2025))`. The order of events matters. Sales were already high in 2021 to mid-2022, before the price wave. Then prices jumped, and many buyers, especially local households on Armenian salaries, were priced out. Only after prices stabilised did activity return. The mix of buyers also changed. In 2025 two thirds of sales were in the North and West. Sales in the East fell from `r comma(sum(transactions$sales[transactions$zone == "East" & transactions$year == 2021]))` in 2021 to `r comma(sum(transactions$sales[transactions$zone == "East" & transactions$year == 2025]))` in 2025.
+
+```{r fig6, fig.height=2.7, fig.cap="Relationship between the yearly change in the number of sales and the yearly change in prices in Yerevan (one point per quarter, 2019 to 2026). The line is a linear fit with a 95% confidence band."}
+ggplot(h4, aes(x = sales_yoy, y = yoy_growth)) +
+  geom_hline(yintercept = 0, colour = "grey70", linewidth = 0.3) +
+  geom_vline(xintercept = 0, colour = "grey70", linewidth = 0.3) +
+  geom_smooth(method = "lm", colour = "black", fill = "grey80",
+              linewidth = 0.6) +
+  geom_point(aes(colour = period), size = 2) +
+  geom_text(data = filter(h4, abs(sales_yoy) > 60 | yoy_growth > 20),
+            aes(label = q_label(date)),
+            size = 2.3, vjust = -0.7, check_overlap = TRUE) +
+  scale_colour_manual(values = period_colors) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  annotate("label", x = 75, y = 22, size = 2.7, label.size = 0,
+           label = paste0("r = ", round(h4_test$estimate, 2),
+                          ", p = ", round(h4_test$p.value, 3))) +
+  labs(title = "Quarters with fast-rising prices tended to have falling sales",
+       x = "Change in number of sales vs. year earlier (%)",
+       y = "Change in prices vs.\nyear earlier (%)", colour = NULL)
+```
+
+Figure 6 measures this relationship. The correlation between the yearly change in sales and the yearly change in prices is **negative** (r = `r round(h4_test$estimate, 2)`, 95% CI `r round(h4_test$conf.int[1], 2)` to `r round(h4_test$conf.int[2], 2)`, p = `r round(h4_test$p.value, 3)`). The labels show which quarters drive it. The 2023 quarters (top left) combine the fastest price growth with 30–47% fewer sales. The 2024–2025 quarters (bottom right) combine flat prices with large increases in sales. **H4 is supported in the sense that sales and prices are clearly related, but the relationship is negative rather than positive.** This is consistent with a market where supply is slow to adjust. When prices jump, fewer households can afford to buy. When prices pause, and when buyers rush to use the tax refund before it ends, the number of sales goes up. With 31 quarterly observations and no control variables, this is an association, not a causal estimate.
+
+# Conclusion and Recommendations
+
+```{r table1}
+results <- data.frame(
+  Hypothesis = c("H1: prices rose after 2022", "H2: the rise persisted",
+                  "H3: rise differed by area", "H4: sales linked to prices"),
+  Evidence = c(paste0("Level +", f1(growth_21_25), "% (2021 to 2025); quarterly growth not faster (p = ",
+                      round(qoq_test$p.value, 2), ")"),
+               paste0("2024-25 low still ", f1(100 * (post_min$index / idx_2021q4 - 1)),
+                      "% above end-2021"),
+               paste0("Center +", f1(max(zc$pct_change)), "% vs. West +",
+                      f1(min(zc$pct_change)), "%"),
+               paste0("r = ", round(h4_test$estimate, 2), " between yearly sales and price changes")),
+  Verdict = c("Partly supported", "Supported", "Supported",
+              "Supported (negative link)")
+)
+kable(results, booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  column_spec(2, width = "8.5cm")
+```
+
+Yerevan's housing market did change after 2022, but more gradually than the "migration boom" headlines suggest, and as part of a nationwide rise that was even stronger outside the capital. Prices are now permanently higher. The 2021-to-2025 rise is about 22%, and no part of the city has returned to its pre-2022 level. However, prices were already rising quickly before 2022. The real changes after 2022 were a single sharp wave in 2023, much greater volatility, and a growing gap between the Center and the rest of the city. Sales volumes moved against prices: affordability, not demand alone, determined how many apartments changed hands.
+
+Based on these findings, we have the following recommendations:
+
+* **For households:** the 2024 correction was small. Waiting for prices to return to 2021 levels has not paid off historically. Outside the Center, the North and West have had the smallest increases and the most active markets.
+* **For policymakers:** the areas with the most sales (North, West) had the slowest price growth. This suggests that a larger supply of apartments moderates prices, so faster building permits and more construction would help. Changes to mortgage subsidies should be phased in gradually to avoid the kind of buying rush seen in 2024.
+* **For further research:** future work could deflate the index by the consumer price index and compare it with rents and with the dram–dollar exchange rate. With the transaction-level data, prices for each of the 12 districts could be estimated.
+
+**Limitations.** The CBA index is nominal and is published only for five sub-districts. Our period split at 2022 is a choice, and moving it by a few quarters changes the growth comparison. The correlations are descriptive and do not control for income, interest rates or the exchange rate.
+
+# References
+
+Central Bank of Armenia. (2026a). *Residential property price index* [Data set, export of all data, accessed 4 December 2026]. https://www.cba.am/en/statistics/residential-property-price-index/277
+
+Central Bank of Armenia. (2026b). *Methodology description: Residential property price index*. https://www.cba.am/en/statistics/real-sector/225
+
+Central Bank of Armenia. (2026c). *Residential property price index (RPPI) in Armenia (2026 Q3)*. https://www.cba.am/en/statistics/residential-property-price-index/277
+
+Euronews. (2022, July 17). *Housing prices surge in Yerevan as Russians flock to Armenia because of war*. https://www.euronews.com/2022/07/17/housing-prices-surge-in-yerevan-as-russians-flock-to-armenia-because-of-war
+
+Eurostat. (2013). *Handbook on residential property prices indices (RPPIs)*. Publications Office of the European Union.
+
+Gonzalez, L., & Ortega, F. (2013). Immigration and housing booms: Evidence from Spain. *Journal of Regional Science, 53*(1), 37–59.
+
+Grant Thornton Armenia. (2026). *RA real estate market*. https://www.grantthornton.am/globalassets/1.-member-firms/armenia/ra-real-estate-market_eng_2026.pdf
+
+JAMnews. (2023). *How the influx of Russian citizens has affected the Armenian real estate market*. https://jam-news.net/impact-of-russians-moving/
+
+JAMnews. (2026, April 9). *High demand for new housing in Armenia: What's driving it and what to expect*. https://jam-news.net/high-demand-for-new-housing-in-armenia-whats-driving-it-and-what-to-expect/
+
+Saiz, A. (2007). Immigration and housing rents in American cities. *Journal of Urban Economics, 61*(2), 345–371.
+
+Tufte, E. R. (2001). *The visual display of quantitative information* (2nd ed.). Graphics Press.
+
+Wickham, H. (2016). *ggplot2: Elegant graphics for data analysis* (2nd ed.). Springer.
+
+\newpage
+
+# Appendix
+
+```{r tableA}
+zone_table <- district_zones %>%
+  group_by(zone) %>%
+  summarise(Districts = paste(district, collapse = ", ")) %>%
+  left_join(zone_change, by = "zone") %>%
+  left_join(transactions %>% filter(year == 2025) %>% group_by(zone) %>%
+              summarise(sales_2025 = sum(sales)), by = "zone") %>%
+  mutate(zone = factor(zone, levels = zone_levels)) %>%
+  arrange(zone) %>%
+  transmute(`Sub-district` = zone, `Administrative districts` = Districts,
+            `Index 2021` = round(y2021, 1), `Index 2025` = round(y2025, 1),
+            `Change (%)` = round(pct_change, 1), `Sales 2025` = sales_2025)
+kable(zone_table, booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 8.5) %>%
+  column_spec(2, width = "5.5cm")
+```
+
+**Reproducibility.** Knitting `report.Rmd` from the project folder reproduces this PDF exactly. All inputs are in `data/`: the CBA export, the Yerevan district shapefile from the course materials, and the district-to-sub-district mapping. The data cleaning code is in `R/prepare_data.R`, which the report runs at the start.
